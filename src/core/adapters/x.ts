@@ -25,6 +25,25 @@ function twitterKey(): string | null {
   return parsed.TWITTER_API_KEY ?? null;
 }
 
+type ReadConfig = { origin: string; key: string };
+
+function readConfig(): ReadConfig | null {
+  const origin = process.env.X_READ_ORIGIN?.trim();
+  const key = process.env.X_READ_KEY?.trim();
+  if (!origin && !key) {
+    const legacy = twitterKey();
+    return legacy ? { origin: "https://api.twitterapi.io", key: legacy } : null;
+  }
+  if (!origin || !key) return null;
+  try {
+    const url = new URL(origin);
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.pathname !== "/") return null;
+    return { origin: url.origin, key };
+  } catch {
+    return null;
+  }
+}
+
 function pickTweet(payload: unknown): JsonRecord {
   const root = record(payload);
   const candidates = [root.tweets, root.data, root.results];
@@ -37,7 +56,7 @@ function pickTweet(payload: unknown): JsonRecord {
 
 function arrayFromPayload(payload: unknown): unknown[] {
   const root = record(payload);
-  for (const candidate of [root.tweets, root.data, root.results]) {
+  for (const candidate of [root.tweets, record(root.data).tweets, root.data, root.results]) {
     if (Array.isArray(candidate)) return candidate;
   }
   return [];
@@ -67,10 +86,10 @@ function comparable(entry: unknown, source: "author" | "topic", index: number): 
   };
 }
 
-async function fetchTwitter(key: string, endpoint: string, params: Record<string, string>): Promise<unknown> {
-  const url = new URL(`https://api.twitterapi.io${endpoint}`);
+async function fetchTwitter(config: ReadConfig, endpoint: string, params: Record<string, string>): Promise<unknown> {
+  const url = new URL(endpoint, config.origin);
   for (const [name, value] of Object.entries(params)) url.searchParams.set(name, value);
-  const response = await fetch(url, { headers: { "X-API-Key": key } });
+  const response = await fetch(url, { headers: { "X-API-Key": config.key }, redirect: "error" });
   if (!response.ok) throw new Error(`X context endpoint ${response.status}`);
   return response.json() as Promise<unknown>;
 }
@@ -147,30 +166,33 @@ function normalizeTweet(parsed: ParsedSource, payload: unknown): SourceSnapshot 
 
 export const xAdapter: PlatformAdapter = {
   async collect(parsed): Promise<CollectionResult> {
-    const key = twitterKey();
-    if (!key) return {
+    const config = readConfig();
+    if (!config) return {
       state: "blocked", source: null, localVideoPath: null, rawPayload: null,
       context: emptyContext(),
-      message: "未找到只读 X API 凭据。请在 TWITTER_API_KEY 或既有 twitter-mcp 配置中设置。"
+      message: "请同时配置可信的 HTTPS 源地址 X_READ_ORIGIN 和对应的 X_READ_KEY。"
     };
-    const response = await fetch(`https://api.twitterapi.io/twitter/tweets?tweet_ids=${encodeURIComponent(parsed.externalId)}`, {
-      headers: { "X-API-Key": key }
+    const response = await fetch(`${config.origin}/twitter/tweets?tweet_ids=${encodeURIComponent(parsed.externalId)}`, {
+      headers: { "X-API-Key": config.key }, redirect: "error"
     });
     if (!response.ok) {
       return {
         state: "blocked", source: null, localVideoPath: null,
         rawPayload: { status: response.status },
         context: emptyContext(),
-        message: `X 只读接口返回 ${response.status}，请检查额度或链接可访问性。`
+        message: response.status === 410
+          ? "X 读取端点已停用（HTTP 410），请核对 X_READ_ORIGIN 和 X_READ_KEY。"
+          : `X 只读接口返回 ${response.status}，请检查额度或链接可访问性。`
       };
     }
     const rawPayload: unknown = await response.json();
     const source = normalizeTweet(parsed, rawPayload);
     const query = source.tags[0] ?? source.text.split(/[\s，。！？,.!?]+/).filter((part) => part.length > 1).slice(0, 2).join(" ");
+    const timelinePath = config.origin === "https://api.twitterapi.io" ? "/twitter/user/tweets" : "/twitter/user/last_tweets";
     const [timelineResult, repliesResult, searchResult] = await Promise.allSettled([
-      source.author.handle ? fetchTwitter(key, "/twitter/user/tweets", { userName: source.author.handle, includeReplies: "false" }) : Promise.reject(new Error("missing handle")),
-      fetchTwitter(key, "/twitter/tweet/replies", { tweetId: parsed.externalId }),
-      query ? fetchTwitter(key, "/twitter/tweet/advanced_search", { query, queryType: "Top" }) : Promise.reject(new Error("missing query"))
+      source.author.handle ? fetchTwitter(config, timelinePath, { userName: source.author.handle, includeReplies: "false" }) : Promise.reject(new Error("missing handle")),
+      fetchTwitter(config, "/twitter/tweet/replies", { tweetId: parsed.externalId }),
+      query ? fetchTwitter(config, "/twitter/tweet/advanced_search", { query, queryType: "Top" }) : Promise.reject(new Error("missing query"))
     ]);
     const timeline = timelineResult.status === "fulfilled" ? timelineResult.value : null;
     const replies = repliesResult.status === "fulfilled" ? repliesResult.value : null;
